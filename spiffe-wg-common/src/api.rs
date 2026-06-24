@@ -25,6 +25,12 @@ pub struct SyncResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenewResponse {
+    pub certificate_pem: String,
+    pub private_key_pem: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerResponse {
     pub spiffe_id: String,
     pub wireguard_pubkey: String,

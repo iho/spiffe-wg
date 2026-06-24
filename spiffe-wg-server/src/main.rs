@@ -16,7 +16,7 @@ use hyper_util::service::TowerToHyperService;
 
 use spiffe_wg_common::ServerConfig;
 use spiffe_wg_common::api::{
-    BootstrapRequest, BootstrapResponse, PeerResponse, SyncRequest, SyncResponse
+    BootstrapRequest, BootstrapResponse, PeerResponse, RenewResponse, SyncRequest, SyncResponse
 };
 
 pub mod db;
@@ -164,6 +164,7 @@ async fn main() -> Result<()> {
             let app = Router::new()
                 .route("/api/v1/bootstrap", post(bootstrap_handler))
                 .route("/api/v1/sync", post(sync_handler))
+                .route("/api/v1/renew", post(renew_handler))
                 .with_state(state);
 
             let listener = tokio::net::TcpListener::bind(&config.listen_address)
@@ -337,6 +338,27 @@ async fn sync_handler(
         Err(e) => {
             eprintln!("Failed to get authorized peers: {:?}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
+        }
+    }
+}
+
+async fn renew_handler(
+    State(state): State<AppState>,
+    Extension(client_spiffe_id): Extension<ClientSpiffeId>,
+) -> impl IntoResponse {
+    let spiffe_id = client_spiffe_id.0;
+    println!("[renew] Renew request from: {}", spiffe_id);
+    let ttl_hours = state.config.ca.svid_ttl_hours;
+    match state.ca.sign_svid(&spiffe_id, ttl_hours) {
+        Ok((cert_pem, key_pem)) => {
+            (StatusCode::OK, Json(RenewResponse {
+                certificate_pem: cert_pem,
+                private_key_pem: key_pem,
+            })).into_response()
+        }
+        Err(e) => {
+            eprintln!("[renew] Failed to sign renewed SVID for {}: {:?}", spiffe_id, e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to renew SVID").into_response()
         }
     }
 }

@@ -1,7 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use anyhow::{Context, Result};
 use base64::prelude::*;
+use x509_parser::prelude::*;
 
 use spiffe_wg_common::AgentConfig;
 use spiffe_wg_common::api::SyncRequest;
@@ -45,6 +47,21 @@ struct RunArgs {
     /// Path to agent config file
     #[arg(short, long, default_value = "agent.yaml")]
     config: PathBuf,
+}
+
+fn cert_not_after(cert_path: &Path) -> Result<SystemTime> {
+    let pem = std::fs::read_to_string(cert_path)
+        .context("Failed to read certificate file")?;
+    let der = rustls_pemfile::certs(&mut std::io::Cursor::new(pem.as_bytes()))
+        .next()
+        .context("No certificate found in PEM file")?
+        .context("Failed to parse certificate PEM")?;
+    let (_, cert) = X509Certificate::from_der(&der)
+        .map_err(|e| anyhow::anyhow!("Failed to parse certificate DER: {:?}", e))?;
+    let ts = cert.validity().not_after.timestamp();
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(ts.max(0) as u64))
+        .context("Certificate not_after timestamp out of range")
 }
 
 #[tokio::main]
@@ -173,10 +190,53 @@ async fn main() -> Result<()> {
                 }
             });
 
+            // ── Renewal loop ───────────────────────────────────────────────
+            let endpoint_renew = config.control_plane.endpoint.clone();
+            let data_dir_renew = config.control_plane.data_dir.clone();
+
+            let renewal_handle = tokio::spawn(async move {
+                loop {
+                    let cert_path = data_dir_renew.join("agent.crt");
+
+                    // Sleep for half the remaining certificate lifetime, then renew.
+                    let sleep_secs = match cert_not_after(&cert_path) {
+                        Ok(not_after) => {
+                            let remaining = not_after
+                                .duration_since(SystemTime::now())
+                                .unwrap_or(Duration::ZERO);
+                            (remaining / 2).as_secs()
+                        }
+                        Err(e) => {
+                            eprintln!("[renew] Failed to read cert expiry: {:?}", e);
+                            60
+                        }
+                    };
+
+                    if sleep_secs > 0 {
+                        println!(
+                            "[renew] Next renewal in {}s ({:.1}h)",
+                            sleep_secs,
+                            sleep_secs as f64 / 3600.0
+                        );
+                        tokio::time::sleep(tokio::time::Duration::from_secs(sleep_secs)).await;
+                    }
+
+                    println!("[renew] Renewing SVID...");
+                    match client::AgentClient::renew(&endpoint_renew, &data_dir_renew).await {
+                        Ok(()) => println!("[renew] SVID renewed successfully."),
+                        Err(e) => {
+                            eprintln!("[renew] Renewal failed, will retry in 5m: {:?}", e);
+                            tokio::time::sleep(tokio::time::Duration::from_secs(300)).await;
+                        }
+                    }
+                }
+            });
+
             println!("Press Ctrl+C to stop.");
             tokio::signal::ctrl_c().await?;
             println!("Shutting down agent...");
             sync_handle.abort();
+            renewal_handle.abort();
         }
     }
 

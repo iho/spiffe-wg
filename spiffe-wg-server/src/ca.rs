@@ -9,6 +9,7 @@ use rcgen::{
 pub struct Ca {
     pub ca_cert_pem: String,
     pub ca_key_pem: String,
+    pub org_name: String,
 }
 
 impl Ca {
@@ -28,6 +29,7 @@ impl Ca {
             return Ok(Self {
                 ca_cert_pem,
                 ca_key_pem,
+                org_name: org_name.to_string(),
             });
         }
 
@@ -64,6 +66,7 @@ impl Ca {
         Ok(Self {
             ca_cert_pem,
             ca_key_pem,
+            org_name: org_name.to_string(),
         })
     }
 
@@ -96,9 +99,12 @@ impl Ca {
         let ca_key_pair = KeyPair::from_pem(&self.ca_key_pem)
             .context("Failed to parse CA key PEM")?;
 
-        // Reconstruct CA certificate struct from stored key to act as issuer
+        // Reconstruct CA certificate struct from stored key to act as issuer.
+        // Must match the original DN exactly so the `issuer` field of signed
+        // certs matches the `subject` of the stored CA cert during chain verification.
         let mut ca_params = CertificateParams::default();
         ca_params.distinguished_name.push(DnType::CommonName, "SPIFFE-WG Local CA");
+        ca_params.distinguished_name.push(DnType::OrganizationName, &self.org_name);
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![
             KeyUsagePurpose::KeyCertSign,
