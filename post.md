@@ -9,13 +9,13 @@ The standard answer is "just set up WireGuard." And WireGuard is genuinely great
 - What happens when a machine gets compromised — how fast can you kick it out?
 - How do you say "node A can reach port 443 on node B, but nothing else"?
 
-Answering those questions correctly is what **spys** is for.
+Answering those questions correctly is what **spiffe-wg** is for.
 
 ---
 
-## What spys Actually Does
+## What spiffe-wg Actually Does
 
-spys combines two things that belong together but rarely meet outside of large enterprise deployments:
+spiffe-wg combines two things that belong together but rarely meet outside of large enterprise deployments:
 
 **WireGuard** handles the encrypted tunnels. Every packet between your nodes travels through a kernel-level VPN. There's no userspace overhead, no TLS handshake per request, no performance penalty.
 
@@ -56,13 +56,13 @@ Here's what it looks like to set up two nodes — a VPS and a home server.
 ```bash
 # server.yaml
 trust_domain: "home.lab"
-db_path: "/var/lib/spys/control-plane.db"
+db_path: "/var/lib/spiffe-wg/control-plane.db"
 listen_address: "0.0.0.0:8443"
 ca:
   organization: "Home Lab CA"
   svid_ttl_hours: 24
-  cert_path: "/var/lib/spys/ca.crt"
-  key_path: "/var/lib/spys/ca.key"
+  cert_path: "/var/lib/spiffe-wg/ca.crt"
+  key_path: "/var/lib/spiffe-wg/ca.key"
 ```
 
 ```bash
@@ -97,8 +97,8 @@ Copy `ca.crt` from the VPS to each node (this is the only manual step — it pin
 node_identity: "spiffe://home.lab/node/home-nas"
 control_plane:
   endpoint: "https://your-vps-ip:8443"
-  ca_cert: "/etc/spys/ca.crt"
-  data_dir: "/var/lib/spys/agent"
+  ca_cert: "/etc/spiffe-wg/ca.crt"
+  data_dir: "/var/lib/spiffe-wg/agent"
 wireguard:
   interface_name: "spiffewg0"
   listen_port: 51820
@@ -197,9 +197,9 @@ systemctl enable --now spiffe-wg-agent    # on each node
 
 ## Why Not Just Use WireGuard Directly?
 
-You can. But then you own every problem that spys solves:
+You can. But then you own every problem that spiffe-wg solves:
 
-| Problem | Raw WireGuard | spys |
+| Problem | Raw WireGuard | spiffe-wg |
 |---|---|---|
 | Node authentication | Pre-shared keys you manage manually | Short-lived SVIDs, cryptographically signed |
 | New node joins | Edit config on every existing node | One `token create`, agents update automatically |
@@ -208,7 +208,7 @@ You can. But then you own every problem that spys solves:
 | Per-peer port restrictions | Not supported | Policy-based, enforced via iptables |
 | Peer discovery behind NAT | Manual endpoint tracking | Automatic via control plane |
 
-If you have 2 nodes that never change, raw WireGuard is fine. Once you're managing 5+ nodes with any kind of policy, the operational overhead adds up fast. spys is what you reach for when that happens.
+If you have 2 nodes that never change, raw WireGuard is fine. Once you're managing 5+ nodes with any kind of policy, the operational overhead adds up fast. spiffe-wg is what you reach for when that happens.
 
 ---
 
