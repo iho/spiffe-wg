@@ -1,0 +1,51 @@
+# Control plane — runs on a VPS or any host with a public IP.
+# Usage:
+#   1. Place server.yaml in the same directory as this file.
+#   2. Copy the generated ca.crt to your agent nodes after first start.
+#   3. docker compose -f docker-compose.server.yml up -d
+#
+# To run CLI admin commands against the live database:
+#   docker compose -f docker-compose.server.yml exec server \
+#       spiffe-wg-server node list --config /etc/spiffe-wg/server.yaml
+
+services:
+  server:
+    build:
+      context: ../..
+      dockerfile: contrib/docker/Dockerfile.server
+    image: spiffe-wg-server:latest
+    restart: unless-stopped
+
+    ports:
+      # mTLS API — must be reachable from agent nodes
+      - "8443:8443"
+
+    volumes:
+      # Your server.yaml (read-only)
+      - ./server.yaml:/etc/spiffe-wg/server.yaml:ro
+      # Persistent CA keys and SQLite database
+      - server-data:/var/lib/spiffe-wg/server
+
+    environment:
+      RUST_LOG: info
+
+    # On first start the server generates ca.crt inside the container volume.
+    # Extract it so you can copy it to agent nodes:
+    #   docker compose -f docker-compose.server.yml cp \
+    #       server:/var/lib/spiffe-wg/server/ca.crt ./ca.crt
+    # (Adjust ca.cert_path in server.yaml to /var/lib/spiffe-wg/server/ca.crt)
+
+    healthcheck:
+      # Requires curl in the image; swap for wget if not available.
+      # Uses the unauthenticated health endpoint — no client cert needed.
+      test: ["CMD", "sh", "-c",
+             "cat /var/lib/spiffe-wg/server/ca.crt | \
+              openssl s_client -connect localhost:8443 -CAfile /var/lib/spiffe-wg/server/ca.crt \
+              -quiet 2>/dev/null <<< 'GET /api/v1/health HTTP/1.0\r\n\r\n' | grep -q ok"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  server-data:

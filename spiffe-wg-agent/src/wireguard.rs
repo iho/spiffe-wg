@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use anyhow::{Context, Result};
+use tracing::{info, warn};
+use spiffe_wg_common::api::PortRange;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Public types
@@ -18,6 +20,8 @@ pub struct WireGuardPeer {
     pub endpoint: Option<String>,
     /// SPIFFE ID (used only for logging).
     pub spiffe_id: String,
+    /// Ports (or ranges) this peer is allowed to send to us. None = unrestricted.
+    pub allowed_ports: Option<Vec<PortRange>>,
 }
 
 /// Manages a single WireGuard interface on behalf of the agent.
@@ -62,9 +66,9 @@ impl WireGuardManager {
         if !self.interface_exists()? {
             self.create_interface()
                 .context("Failed to create WireGuard interface")?;
-            println!("[wg] Created interface '{}'", self.interface);
+            info!("Created interface '{}'", self.interface);
         } else {
-            println!("[wg] Interface '{}' already exists", self.interface);
+            info!("Interface '{}' already exists", self.interface);
         }
 
         self.configure_interface()
@@ -76,8 +80,8 @@ impl WireGuardManager {
         self.set_interface_up()
             .context("Failed to bring WireGuard interface up")?;
 
-        println!(
-            "[wg] Interface '{}' is up with address {}",
+        info!(
+            "Interface '{}' is up with address {}",
             self.interface, self.overlay_cidr
         );
         Ok(())
@@ -165,7 +169,7 @@ impl WireGuardManager {
 
         // Remove stale peers first
         for stale in current_set.difference(&desired_pubkeys) {
-            println!("[wg] Removing stale peer {:.8}…", stale);
+            info!("Removing stale peer {:.8}", stale);
             self.remove_peer(stale)
                 .with_context(|| format!("Failed to remove WireGuard peer {}", stale))?;
         }
@@ -177,8 +181,8 @@ impl WireGuardManager {
             } else {
                 "Adding"
             };
-            println!(
-                "[wg] {} peer {:.8}… (SPIFFE ID: {})",
+            info!(
+                "{} peer {:.8} (SPIFFE ID: {})",
                 action, peer.pubkey, peer.spiffe_id
             );
             self.set_peer(peer)
@@ -186,10 +190,15 @@ impl WireGuardManager {
         }
 
         if desired.is_empty() {
-            println!("[wg] No authorized peers — interface left with no peers.");
+            info!("No authorized peers — interface left with no peers");
         } else {
-            println!("[wg] Peer reconciliation complete ({} peers active).", desired.len());
+            info!("Peer reconciliation complete ({} peers active)", desired.len());
         }
+
+        if let Err(e) = self.sync_port_rules(desired) {
+            warn!("Port rule sync failed (iptables may be unavailable): {:?}", e);
+        }
+
         Ok(())
     }
 
@@ -230,6 +239,78 @@ impl WireGuardManager {
     /// Remove a peer by its public key.
     pub fn remove_peer(&self, pubkey: &str) -> Result<()> {
         run_cmd_status("wg", &["set", &self.interface, "peer", pubkey, "remove"])
+    }
+
+    // ── Port enforcement ──────────────────────────────────────────────────
+
+    /// Rebuild iptables rules for the interface's dedicated chain so that peers
+    /// with `allowed_ports` can only send traffic on those TCP/UDP ports.
+    ///
+    /// Uses a chain named `SPIFFEWG-<interface>` jumped to from INPUT.  The chain
+    /// is flushed and rebuilt on every call, making the operation idempotent.
+    /// Peers with `allowed_ports = None` are accepted without restriction.
+    pub fn sync_port_rules(&self, peers: &[WireGuardPeer]) -> Result<()> {
+        let chain = format!("SPIFFEWG-{}", self.interface);
+
+        // Create the chain if it doesn't already exist.
+        let _ = Command::new("iptables")
+            .args(["-N", &chain])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        // Ensure INPUT jumps into the chain (insert at position 1 if missing).
+        let jump_exists = Command::new("iptables")
+            .args(["-C", "INPUT", "-i", &self.interface, "-j", &chain])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !jump_exists {
+            run_cmd_status("iptables", &["-I", "INPUT", "1", "-i", &self.interface, "-j", &chain])?;
+        }
+
+        // Flush chain to rebuild from scratch.
+        run_cmd_status("iptables", &["-F", &chain])?;
+
+        // Always allow ICMP so ping/traceroute keep working.
+        run_cmd_status("iptables", &["-A", &chain, "-p", "icmp", "-j", "ACCEPT"])?;
+
+        for peer in peers {
+            // Extract the bare IP from the first allowed-IP CIDR (e.g. "10.8.0.2/32" → "10.8.0.2").
+            let src_ip = peer.allowed_ips
+                .first()
+                .map(|cidr| cidr.split('/').next().unwrap_or(cidr).to_string())
+                .unwrap_or_else(|| "0.0.0.0".to_string());
+
+            match &peer.allowed_ports {
+                Some(ports) if !ports.is_empty() => {
+                    for pr in ports {
+                        let dport = pr.to_iptables_dport();
+                        for proto in &["tcp", "udp"] {
+                            run_cmd_status("iptables", &[
+                                "-A", &chain,
+                                "-s", &src_ip,
+                                "-p", proto,
+                                "--dport", &dport,
+                                "-j", "ACCEPT",
+                            ])?;
+                        }
+                    }
+                    // Block everything else from this peer.
+                    run_cmd_status("iptables", &["-A", &chain, "-s", &src_ip, "-j", "DROP"])?;
+                    let ranges: Vec<String> = ports.iter().map(|r| r.to_string()).collect();
+                    info!("{} restricted to {}", peer.spiffe_id, ranges.join(", "));
+                }
+                _ => {
+                    // No restriction: accept all traffic from this peer.
+                    run_cmd_status("iptables", &["-A", &chain, "-s", &src_ip, "-j", "ACCEPT"])?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     // ── Diagnostics ───────────────────────────────────────────────────────

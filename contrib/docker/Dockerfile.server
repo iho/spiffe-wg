@@ -1,0 +1,42 @@
+# ── Build stage ───────────────────────────────────────────────────────────────
+FROM rust:1-bookworm AS builder
+
+WORKDIR /build
+# Cache dependency compilation separately from source changes
+COPY Cargo.toml Cargo.lock ./
+COPY spiffe-wg-common/Cargo.toml spiffe-wg-common/
+COPY spiffe-wg-server/Cargo.toml  spiffe-wg-server/
+COPY spiffe-wg-agent/Cargo.toml   spiffe-wg-agent/
+# Create empty lib/main stubs so `cargo build` can resolve the dependency graph
+RUN mkdir -p spiffe-wg-common/src spiffe-wg-server/src spiffe-wg-agent/src && \
+    echo "fn main() {}" > spiffe-wg-server/src/main.rs && \
+    echo "fn main() {}" > spiffe-wg-agent/src/main.rs  && \
+    touch spiffe-wg-common/src/lib.rs && \
+    cargo build --release --bin spiffe-wg-server && \
+    rm -rf spiffe-wg-*/src
+
+# Build the real source
+COPY spiffe-wg-common/src spiffe-wg-common/src
+COPY spiffe-wg-server/src spiffe-wg-server/src
+RUN touch spiffe-wg-server/src/main.rs && \
+    cargo build --release --bin spiffe-wg-server
+
+# ── Runtime stage ─────────────────────────────────────────────────────────────
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home --shell /usr/sbin/nologin spiffe-wg \
+    && mkdir -p /var/lib/spiffe-wg/server /etc/spiffe-wg \
+    && chown spiffe-wg:spiffe-wg /var/lib/spiffe-wg/server
+
+COPY --from=builder /build/target/release/spiffe-wg-server /usr/local/bin/
+
+USER spiffe-wg
+
+# mTLS API port
+EXPOSE 8443
+
+# server.yaml must be mounted at /etc/spiffe-wg/server.yaml
+CMD ["spiffe-wg-server", "run", "--config", "/etc/spiffe-wg/server.yaml"]

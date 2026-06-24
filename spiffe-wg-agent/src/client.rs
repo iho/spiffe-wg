@@ -1,8 +1,32 @@
 use std::path::Path;
 use anyhow::{Context, Result};
+use tracing::info;
 use spiffe_wg_common::api::{BootstrapRequest, BootstrapResponse, RenewResponse, SyncRequest, SyncResponse};
 
 pub struct AgentClient;
+
+/// Build a reqwest client configured for mTLS using the agent's SVID and pinned CA.
+fn build_mtls_client(data_dir: &Path) -> Result<reqwest::Client> {
+    let cert_pem = std::fs::read_to_string(data_dir.join("agent.crt"))
+        .context("Failed to read agent.crt")?;
+    let key_pem = std::fs::read_to_string(data_dir.join("agent.key"))
+        .context("Failed to read agent.key")?;
+    let ca_pem = std::fs::read_to_string(data_dir.join("control-plane-ca.crt"))
+        .context("Failed to read control-plane-ca.crt")?;
+
+    let ca_cert = reqwest::Certificate::from_pem(ca_pem.as_bytes())
+        .context("Failed to parse CA cert")?;
+    let identity_pem = format!("{}\n{}", cert_pem, key_pem);
+    let identity = reqwest::Identity::from_pem(identity_pem.as_bytes())
+        .context("Failed to construct mTLS identity from cert and key")?;
+
+    reqwest::Client::builder()
+        .add_root_certificate(ca_cert)
+        .tls_built_in_root_certs(false)
+        .identity(identity)
+        .build()
+        .context("Failed to build mTLS HTTP client")
+}
 
 impl AgentClient {
     pub async fn bootstrap(
@@ -24,7 +48,7 @@ impl AgentClient {
             .context("Failed to build HTTP bootstrap client")?;
 
         let url = format!("{}/api/v1/bootstrap", endpoint);
-        println!("Connecting to bootstrap endpoint: {}", url);
+        info!("Connecting to bootstrap endpoint: {}", url);
 
         let req_body = BootstrapRequest {
             token: token.to_string(),
@@ -63,10 +87,16 @@ impl AgentClient {
             .context("Failed to write agent cert to disk")?;
         std::fs::write(&key_path, &resp_body.private_key_pem)
             .context("Failed to write agent key to disk")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                .context("Failed to restrict permissions on agent key")?;
+        }
         std::fs::write(&local_ca_path, &resp_body.ca_certificate_pem)
             .context("Failed to write CA cert copy to disk")?;
 
-        println!("SVID credentials written to: {:?}", data_dir);
+        info!("SVID credentials written to {:?}", data_dir);
         Ok(())
     }
 
@@ -75,33 +105,7 @@ impl AgentClient {
         data_dir: &Path,
         req: SyncRequest,
     ) -> Result<SyncResponse> {
-        let cert_path = data_dir.join("agent.crt");
-        let key_path = data_dir.join("agent.key");
-        let ca_cert_path = data_dir.join("control-plane-ca.crt");
-
-        // Load SVID client cert and key for mutual TLS
-        let cert_pem = std::fs::read_to_string(&cert_path)
-            .context("Failed to read agent.crt")?;
-        let key_pem = std::fs::read_to_string(&key_path)
-            .context("Failed to read agent.key")?;
-        let ca_pem = std::fs::read_to_string(&ca_cert_path)
-            .context("Failed to read control-plane-ca.crt")?;
-
-        let ca_cert = reqwest::Certificate::from_pem(ca_pem.as_bytes())
-            .context("Failed to parse CA cert")?;
-
-        // Combine cert + key to form mTLS identity
-        let identity_pem = format!("{}\n{}", cert_pem, key_pem);
-        let identity = reqwest::Identity::from_pem(identity_pem.as_bytes())
-            .context("Failed to construct mTLS identity from cert and key")?;
-
-        let client = reqwest::Client::builder()
-            .add_root_certificate(ca_cert)
-            .tls_built_in_root_certs(false)   // trust only our control-plane CA
-            .identity(identity)
-            .build()
-            .context("Failed to build HTTP mTLS client")?;
-
+        let client = build_mtls_client(data_dir)?;
         let url = format!("{}/api/v1/sync", endpoint);
         let response = client
             .post(&url)
@@ -131,28 +135,7 @@ impl AgentClient {
     pub async fn renew(endpoint: &str, data_dir: &Path) -> Result<()> {
         let cert_path = data_dir.join("agent.crt");
         let key_path = data_dir.join("agent.key");
-        let ca_cert_path = data_dir.join("control-plane-ca.crt");
-
-        let cert_pem = std::fs::read_to_string(&cert_path)
-            .context("Failed to read agent.crt for renewal")?;
-        let key_pem = std::fs::read_to_string(&key_path)
-            .context("Failed to read agent.key for renewal")?;
-        let ca_pem = std::fs::read_to_string(&ca_cert_path)
-            .context("Failed to read control-plane-ca.crt for renewal")?;
-
-        let ca_cert = reqwest::Certificate::from_pem(ca_pem.as_bytes())
-            .context("Failed to parse CA cert")?;
-        let identity_pem = format!("{}\n{}", cert_pem, key_pem);
-        let identity = reqwest::Identity::from_pem(identity_pem.as_bytes())
-            .context("Failed to construct mTLS identity for renewal")?;
-
-        let client = reqwest::Client::builder()
-            .add_root_certificate(ca_cert)
-            .tls_built_in_root_certs(false)
-            .identity(identity)
-            .build()
-            .context("Failed to build HTTP client for renewal")?;
-
+        let client = build_mtls_client(data_dir)?;
         let url = format!("{}/api/v1/renew", endpoint);
         let response = client
             .post(&url)
@@ -179,6 +162,12 @@ impl AgentClient {
             .context("Failed to write renewed cert to temp file")?;
         std::fs::write(&tmp_key, &resp_body.private_key_pem)
             .context("Failed to write renewed key to temp file")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600))
+                .context("Failed to restrict permissions on renewed key")?;
+        }
         std::fs::rename(&tmp_cert, &cert_path)
             .context("Failed to replace agent.crt with renewed cert")?;
         std::fs::rename(&tmp_key, &key_path)

@@ -4,6 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use anyhow::{Context, Result};
 use base64::prelude::*;
 use x509_parser::prelude::*;
+use tracing::{error, info, warn};
 
 use spiffe_wg_common::AgentConfig;
 use spiffe_wg_common::api::SyncRequest;
@@ -25,6 +26,8 @@ enum Commands {
     Bootstrap(BootstrapArgs),
     /// Run the agent daemon to sync peers and rotation certificates
     Run(RunArgs),
+    /// Show SVID expiry, WireGuard identity, and interface state
+    Status(StatusArgs),
 }
 
 #[derive(Args, Debug)]
@@ -49,6 +52,13 @@ struct RunArgs {
     config: PathBuf,
 }
 
+#[derive(Args, Debug)]
+struct StatusArgs {
+    /// Path to agent config file
+    #[arg(short, long, default_value = "agent.yaml")]
+    config: PathBuf,
+}
+
 fn cert_not_after(cert_path: &Path) -> Result<SystemTime> {
     let pem = std::fs::read_to_string(cert_path)
         .context("Failed to read certificate file")?;
@@ -66,39 +76,47 @@ fn cert_not_after(cert_path: &Path) -> Result<SystemTime> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
     let cli = Cli::parse();
 
     match cli.command {
         Commands::Bootstrap(args) => {
-            println!("Loading agent config from: {:?}", args.config);
+            info!("Loading agent config from {:?}", args.config);
             let config = AgentConfig::load_from_file(&args.config)?;
 
             let ca_path = args.ca_cert.unwrap_or(config.control_plane.ca_cert.clone());
-            println!("Bootstrapping node: {}", config.node_identity);
-            println!("Control plane endpoint: {}", config.control_plane.endpoint);
-            println!("CA Certificate path: {:?}", ca_path);
-            println!("Agent Data Directory: {:?}", config.control_plane.data_dir);
+            info!("Bootstrapping node: {}", config.node_identity);
+            info!("Control plane endpoint: {}", config.control_plane.endpoint);
+            info!("CA certificate path: {:?}", ca_path);
+            info!("Agent data directory: {:?}", config.control_plane.data_dir);
 
             // 1. Generate local WireGuard private/public keypair if not present
             let key_path = config.control_plane.data_dir.join("wg.key");
             let pub_key_path = config.control_plane.data_dir.join("wg.pub");
             if !key_path.exists() {
-                println!("Generating local WireGuard static keypair...");
+                info!("Generating local WireGuard static keypair");
                 let private_key = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
                 let public_key = x25519_dalek::PublicKey::from(&private_key);
-                
+
                 let private_base64 = BASE64_STANDARD.encode(private_key.to_bytes());
                 let public_base64 = BASE64_STANDARD.encode(public_key.to_bytes());
-                
+
                 std::fs::create_dir_all(&config.control_plane.data_dir)
                     .context("Failed to create data directory for keypair")?;
                 std::fs::write(&key_path, private_base64)
                     .context("Failed to write WireGuard private key")?;
                 std::fs::write(&pub_key_path, public_base64)
                     .context("Failed to write WireGuard public key")?;
-                println!("WireGuard keypair generated and saved.");
+                info!("WireGuard keypair generated and saved");
             } else {
-                println!("Existing WireGuard keypair found.");
+                info!("Existing WireGuard keypair found");
             }
 
             // 2. Perform HTTP bootstrap call to fetch SVID client cert
@@ -109,16 +127,16 @@ async fn main() -> Result<()> {
                 &config.control_plane.data_dir,
             ).await?;
 
-            println!("Agent bootstrapped successfully.");
+            info!("Agent bootstrapped successfully");
         }
         Commands::Run(args) => {
-            println!("Loading agent config from: {:?}", args.config);
+            info!("Loading agent config from {:?}", args.config);
             let config = AgentConfig::load_from_file(&args.config)?;
 
-            println!("Starting agent for: {}", config.node_identity);
-            println!("Interface name: {}", config.wireguard.interface_name);
-            println!("Overlay IP: {}", config.wireguard.overlay_ip);
-            println!("Control plane endpoint: {}", config.control_plane.endpoint);
+            info!("Starting agent for: {}", config.node_identity);
+            info!("Interface name: {}", config.wireguard.interface_name);
+            info!("Overlay IP: {}", config.wireguard.overlay_ip);
+            info!("Control plane endpoint: {}", config.control_plane.endpoint);
 
             // Read our public key
             let pubkey_path = config.control_plane.data_dir.join("wg.pub");
@@ -135,7 +153,7 @@ async fn main() -> Result<()> {
                 &config.wireguard.overlay_ip,
             );
 
-            println!("\n[wg] Bringing up WireGuard interface...");
+            info!("Bringing up WireGuard interface");
             wg_manager.ensure_interface()
                 .context("Failed to bring up WireGuard interface. Are you running as root?")?;
 
@@ -146,8 +164,14 @@ async fn main() -> Result<()> {
             let advertised_endpoint = config.wireguard.advertised_endpoint.clone();
 
             let sync_handle = tokio::spawn(async move {
+                const SYNC_INTERVAL_SECS: u64 = 30;
+                const BACKOFF_INIT_SECS: u64 = 5;
+                const BACKOFF_MAX_SECS: u64 = 300;
+
+                let mut backoff_secs = BACKOFF_INIT_SECS;
+
                 loop {
-                    println!("\n[sync] Checking in with control plane...");
+                    info!("Checking in with control plane");
                     let req = SyncRequest {
                         wireguard_pubkey: pubkey.clone(),
                         overlay_ip: overlay_ip.clone(),
@@ -156,12 +180,9 @@ async fn main() -> Result<()> {
 
                     match client::AgentClient::sync(&endpoint, &data_dir, req).await {
                         Ok(resp) => {
-                            println!(
-                                "[sync] Check-in OK — {} authorized peer(s)",
-                                resp.peers.len()
-                            );
+                            backoff_secs = BACKOFF_INIT_SECS; // reset on success
+                            info!("Check-in OK — {} authorized peer(s)", resp.peers.len());
 
-                            // Convert PeerResponse → WireGuardPeer
                             let desired: Vec<wireguard::WireGuardPeer> = resp
                                 .peers
                                 .into_iter()
@@ -173,20 +194,23 @@ async fn main() -> Result<()> {
                                         allowed_ips,
                                         endpoint: p.advertised_endpoint,
                                         spiffe_id: p.spiffe_id,
+                                        allowed_ports: p.allowed_ports,
                                     }
                                 })
                                 .collect();
 
                             if let Err(e) = wg_manager.reconcile_peers(&desired) {
-                                eprintln!("[wg] Peer reconciliation failed: {:?}", e);
+                                error!("Peer reconciliation failed: {:?}", e);
                             }
+
+                            tokio::time::sleep(tokio::time::Duration::from_secs(SYNC_INTERVAL_SECS)).await;
                         }
                         Err(e) => {
-                            eprintln!("[sync] Failed to sync with control plane: {:?}", e);
+                            warn!("Check-in failed, retrying in {}s: {:?}", backoff_secs, e);
+                            tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(BACKOFF_MAX_SECS);
                         }
                     }
-
-                    tokio::time::sleep(tokio::time::Duration::from_secs(30)).await;
                 }
             });
 
@@ -207,36 +231,79 @@ async fn main() -> Result<()> {
                             (remaining / 2).as_secs()
                         }
                         Err(e) => {
-                            eprintln!("[renew] Failed to read cert expiry: {:?}", e);
+                            warn!("Failed to read cert expiry: {:?}", e);
                             60
                         }
                     };
 
                     if sleep_secs > 0 {
-                        println!(
-                            "[renew] Next renewal in {}s ({:.1}h)",
+                        info!(
+                            "Next renewal in {}s ({:.1}h)",
                             sleep_secs,
                             sleep_secs as f64 / 3600.0
                         );
                         tokio::time::sleep(tokio::time::Duration::from_secs(sleep_secs)).await;
                     }
 
-                    println!("[renew] Renewing SVID...");
+                    info!("Renewing SVID");
                     match client::AgentClient::renew(&endpoint_renew, &data_dir_renew).await {
-                        Ok(()) => println!("[renew] SVID renewed successfully."),
+                        Ok(()) => info!("SVID renewed successfully"),
                         Err(e) => {
-                            eprintln!("[renew] Renewal failed, will retry in 5m: {:?}", e);
+                            warn!("Renewal failed, will retry in 5m: {:?}", e);
                             tokio::time::sleep(tokio::time::Duration::from_secs(300)).await;
                         }
                     }
                 }
             });
 
-            println!("Press Ctrl+C to stop.");
+            info!("Agent running. Press Ctrl+C to stop");
             tokio::signal::ctrl_c().await?;
-            println!("Shutting down agent...");
+            info!("Shutting down agent");
             sync_handle.abort();
             renewal_handle.abort();
+        }
+        Commands::Status(args) => {
+            let config = AgentConfig::load_from_file(&args.config)?;
+            let data_dir = &config.control_plane.data_dir;
+
+            println!("Node:          {}", config.node_identity);
+            println!("Overlay IP:    {}", config.wireguard.overlay_ip);
+            println!("Interface:     {}", config.wireguard.interface_name);
+            println!("Control plane: {}", config.control_plane.endpoint);
+
+            // WireGuard public key
+            let pubkey_path = data_dir.join("wg.pub");
+            match std::fs::read_to_string(&pubkey_path) {
+                Ok(k) => println!("WireGuard key: {}", k.trim()),
+                Err(_) => println!("WireGuard key: (not bootstrapped)"),
+            }
+
+            // SVID expiry
+            let cert_path = data_dir.join("agent.crt");
+            match cert_not_after(&cert_path) {
+                Ok(not_after) => {
+                    let remaining = not_after.duration_since(SystemTime::now())
+                        .unwrap_or(Duration::ZERO);
+                    let hours = remaining.as_secs() / 3600;
+                    let mins  = (remaining.as_secs() % 3600) / 60;
+                    if remaining.is_zero() {
+                        println!("SVID expires:  EXPIRED");
+                    } else {
+                        println!("SVID expires:  in {}h {}m", hours, mins);
+                    }
+                }
+                Err(_) => println!("SVID expires:  (not bootstrapped)"),
+            }
+
+            // Live WireGuard interface state
+            println!();
+            let wg = wireguard::WireGuardManager::new(
+                &config.wireguard.interface_name,
+                data_dir.join("wg.key"),
+                config.wireguard.listen_port,
+                &config.wireguard.overlay_ip,
+            );
+            let _ = wg.show();
         }
     }
 

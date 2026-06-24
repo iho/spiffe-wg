@@ -1,0 +1,40 @@
+# ── Build stage ───────────────────────────────────────────────────────────────
+FROM rust:1-bookworm AS builder
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY spiffe-wg-common/Cargo.toml spiffe-wg-common/
+COPY spiffe-wg-server/Cargo.toml  spiffe-wg-server/
+COPY spiffe-wg-agent/Cargo.toml   spiffe-wg-agent/
+RUN mkdir -p spiffe-wg-common/src spiffe-wg-server/src spiffe-wg-agent/src && \
+    echo "fn main() {}" > spiffe-wg-server/src/main.rs && \
+    echo "fn main() {}" > spiffe-wg-agent/src/main.rs  && \
+    touch spiffe-wg-common/src/lib.rs && \
+    cargo build --release --bin spiffe-wg-agent && \
+    rm -rf spiffe-wg-*/src
+
+COPY spiffe-wg-common/src spiffe-wg-common/src
+COPY spiffe-wg-agent/src  spiffe-wg-agent/src
+RUN touch spiffe-wg-agent/src/main.rs && \
+    cargo build --release --bin spiffe-wg-agent
+
+# ── Runtime stage ─────────────────────────────────────────────────────────────
+FROM debian:bookworm-slim
+
+# The agent shells out to `ip`, `wg`, and `iptables` — all must be present.
+# The WireGuard *kernel module* must be loaded on the HOST before the container
+# starts (`modprobe wireguard`); it cannot be loaded from inside the container
+# without --privileged.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        iproute2 \
+        wireguard-tools \
+        iptables \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /var/lib/spiffe-wg/agent /etc/spiffe-wg
+
+COPY --from=builder /build/target/release/spiffe-wg-agent /usr/local/bin/
+
+# agent.yaml must be mounted at /etc/spiffe-wg/agent.yaml.
+# Run with --network host, CAP_NET_ADMIN, and CAP_NET_RAW — see docker-compose.agent.yml.
+CMD ["spiffe-wg-agent", "run", "--config", "/etc/spiffe-wg/agent.yaml"]

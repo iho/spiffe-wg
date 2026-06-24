@@ -6,7 +6,7 @@ use axum::{
     extract::{State, Extension},
     http::StatusCode,
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use tower::ServiceExt;
@@ -14,9 +14,13 @@ use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 
+use chrono::DateTime;
+use tracing::{error, info, warn};
+use db::NODE_STALE_SECS;
 use spiffe_wg_common::ServerConfig;
+use serde::Serialize;
 use spiffe_wg_common::api::{
-    BootstrapRequest, BootstrapResponse, PeerResponse, RenewResponse, SyncRequest, SyncResponse
+    BootstrapRequest, BootstrapResponse, PeerResponse, PortRange, RenewResponse, SyncRequest, SyncResponse
 };
 
 pub mod db;
@@ -33,12 +37,18 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Initialize CA certificates and database
+    /// Initialize CA certificates and database, and seed policies from config
     Init(InitArgs),
     /// Run the control plane daemon
     Run(RunArgs),
+    /// Show a summary of registered nodes, policies, and tokens
+    Status(StatusArgs),
     /// Manage bootstrap tokens
     Token(TokenArgs),
+    /// Manage access-control policies at runtime (no restart required)
+    Policy(PolicyArgs),
+    /// Inspect and manage registered nodes
+    Node(NodeArgs),
 }
 
 #[derive(Args, Debug)]
@@ -56,6 +66,12 @@ struct RunArgs {
 }
 
 #[derive(Args, Debug)]
+struct StatusArgs {
+    #[arg(short, long, default_value = "server.yaml")]
+    config: PathBuf,
+}
+
+#[derive(Args, Debug)]
 struct TokenArgs {
     #[command(subcommand)]
     command: TokenSubcommands,
@@ -65,6 +81,25 @@ struct TokenArgs {
 enum TokenSubcommands {
     /// Create a new bootstrap token for a client agent
     Create(TokenCreateArgs),
+    /// List all tokens (token values are truncated for safety)
+    List(TokenListArgs),
+    /// Revoke an active token before it is used
+    Revoke(TokenRevokeArgs),
+}
+
+#[derive(Args, Debug)]
+struct TokenListArgs {
+    #[arg(short, long, default_value = "server.yaml")]
+    config: PathBuf,
+}
+
+#[derive(Args, Debug)]
+struct TokenRevokeArgs {
+    /// Full token value (as printed by `token create`)
+    #[arg(long)]
+    token: String,
+    #[arg(short, long, default_value = "server.yaml")]
+    config: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -82,6 +117,78 @@ struct TokenCreateArgs {
     config: PathBuf,
 }
 
+#[derive(Args, Debug)]
+struct NodeArgs {
+    #[command(subcommand)]
+    command: NodeSubcommands,
+}
+
+#[derive(Subcommand, Debug)]
+enum NodeSubcommands {
+    /// List all registered nodes and their last check-in time
+    List(PolicyConfigArg),
+    /// Remove a node from the registry (takes effect within one sync cycle)
+    Remove(NodeRemoveArgs),
+}
+
+#[derive(Args, Debug)]
+struct NodeRemoveArgs {
+    /// SPIFFE ID of the node to remove
+    #[arg(long)]
+    spiffe_id: String,
+    #[arg(short, long, default_value = "server.yaml")]
+    config: PathBuf,
+}
+
+#[derive(Args, Debug)]
+struct PolicyArgs {
+    #[command(subcommand)]
+    command: PolicySubcommands,
+}
+
+#[derive(Subcommand, Debug)]
+enum PolicySubcommands {
+    /// List all policies
+    List(PolicyConfigArg),
+    /// Add a new policy
+    Add(PolicyAddArgs),
+    /// Remove a policy by its ID (see `policy list`)
+    Remove(PolicyRemoveArgs),
+}
+
+#[derive(Args, Debug)]
+struct PolicyConfigArg {
+    #[arg(short, long, default_value = "server.yaml")]
+    config: PathBuf,
+}
+
+#[derive(Args, Debug)]
+struct PolicyAddArgs {
+    /// Human-readable policy name
+    #[arg(long)]
+    name: String,
+    /// Source SPIFFE ID
+    #[arg(long)]
+    source: String,
+    /// Destination SPIFFE ID
+    #[arg(long)]
+    destination: String,
+    /// Comma-separated ports or ranges to allow, e.g. "443,8000-8080" (omit for unrestricted)
+    #[arg(long)]
+    ports: Option<String>,
+    #[arg(short, long, default_value = "server.yaml")]
+    config: PathBuf,
+}
+
+#[derive(Args, Debug)]
+struct PolicyRemoveArgs {
+    /// Policy ID shown by `policy list`
+    #[arg(long)]
+    id: i64,
+    #[arg(short, long, default_value = "server.yaml")]
+    config: PathBuf,
+}
+
 #[derive(Clone)]
 struct AppState {
     db: db::Db,
@@ -94,31 +201,41 @@ pub struct ClientSpiffeId(pub String);
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
     let cli = Cli::parse();
 
     match cli.command {
         Commands::Init(args) => {
-            println!("Loading config from: {:?}", args.config);
             let config = ServerConfig::load_from_file(&args.config)?;
-            println!("Trust domain: {}", config.trust_domain);
-            
-            println!("Initializing control plane database at: {:?}", config.db_path);
+            info!(trust_domain = %config.trust_domain, db = ?config.db_path, "Initializing control plane");
+
             let db = db::Db::open(&config.db_path)?;
             db.run_migrations()?;
-            
-            println!("Initializing Certificate Authority at: {:?}", config.ca.cert_path);
+
             let _ca = ca::Ca::load_or_generate(
                 &config.ca.cert_path,
                 &config.ca.key_path,
                 &config.ca.organization,
             )?;
-            println!("Initialization complete.");
+            info!(cert = ?config.ca.cert_path, "CA ready");
+
+            if !config.policies.is_empty() {
+                db.seed_policies(&config.policies)?;
+                info!(count = config.policies.len(), "Policies seeded from config");
+            }
+
+            info!("Initialization complete");
         }
         Commands::Run(args) => {
-            println!("Loading config from: {:?}", args.config);
             let config = ServerConfig::load_from_file(&args.config)?;
-            println!("Database: {:?}", config.db_path);
-            println!("CA Certificate: {:?}", config.ca.cert_path);
+            info!(db = ?config.db_path, ca = ?config.ca.cert_path, "Config loaded");
 
             let db = db::Db::open(&config.db_path)?;
             db.run_migrations()?;
@@ -136,7 +253,7 @@ async fn main() -> Result<()> {
                 .next()
                 .unwrap_or("127.0.0.1")
                 .replace("0.0.0.0", "127.0.0.1");
-            println!("Generating server TLS credentials (SAN: {} + 127.0.0.1)…", listen_ip);
+            info!(san = %listen_ip, "Generating server TLS credentials");
             let extra_sans: Vec<&str> = if listen_ip == "127.0.0.1" {
                 vec!["127.0.0.1"]
             } else {
@@ -162,6 +279,7 @@ async fn main() -> Result<()> {
             };
 
             let app = Router::new()
+                .route("/api/v1/health", get(health_handler))
                 .route("/api/v1/bootstrap", post(bootstrap_handler))
                 .route("/api/v1/sync", post(sync_handler))
                 .route("/api/v1/renew", post(renew_handler))
@@ -179,7 +297,7 @@ async fn main() -> Result<()> {
                     let (stream, peer_addr) = match listener.accept().await {
                         Ok(val) => val,
                         Err(e) => {
-                            eprintln!("Failed to accept TCP connection: {:?}", e);
+                            error!(err = ?e, "Failed to accept TCP connection");
                             continue;
                         }
                     };
@@ -191,7 +309,7 @@ async fn main() -> Result<()> {
                         let tls_stream = match acceptor.accept(stream).await {
                             Ok(s) => s,
                             Err(e) => {
-                                eprintln!("TLS handshake failed for {}: {:?}", peer_addr, e);
+                                warn!(peer_addr = %peer_addr, err = ?e, "TLS handshake failed");
                                 return;
                             }
                         };
@@ -229,17 +347,28 @@ async fn main() -> Result<()> {
                             .serve_connection(io, hyper_service)
                             .await
                         {
-                            eprintln!("Error serving connection from {}: {:?}", peer_addr, err);
+                            warn!(peer_addr = %peer_addr, err = ?err, "Connection error");
                         }
                     });
                 }
             });
 
-            println!("Starting spiffe-wg control plane on {}", config.listen_address);
-            println!("Control plane is running. Press Ctrl+C to stop.");
+            info!(addr = %config.listen_address, "Control plane listening");
             tokio::signal::ctrl_c().await?;
-            println!("Shutting down control plane...");
+            info!("Shutting down");
             handle.abort();
+        }
+        Commands::Status(args) => {
+            let config = ServerConfig::load_from_file(&args.config)?;
+            let db = db::Db::open(&config.db_path)?;
+            let s = db.db_status()?;
+            println!("Control plane status");
+            println!("  DB:              {:?}", config.db_path);
+            println!("  Trust domain:    {}", config.trust_domain);
+            println!("  Listen address:  {}", config.listen_address);
+            println!("  Nodes:           {}", s.node_count);
+            println!("  Policies:        {}", s.policy_count);
+            println!("  Active tokens:   {}", s.active_token_count);
         }
         Commands::Token(token_args) => {
             match token_args.command {
@@ -247,15 +376,128 @@ async fn main() -> Result<()> {
                     let config = ServerConfig::load_from_file(&args.config)?;
                     let db = db::Db::open(&config.db_path)?;
 
-                    println!("Generating bootstrap token using server config: {:?}", args.config);
-                    println!("Assigning identity: {}", args.spiffe_id);
-                    println!("Token TTL: {}", args.ttl);
-                    
                     let ttl_secs = parse_ttl_to_secs(&args.ttl)?;
                     let token = db.create_token(&args.spiffe_id, ttl_secs)?;
-                    
-                    println!("\nSuccessfully generated bootstrap token:");
+                    // Print to stdout (not the log) so the token is easy to capture.
                     println!("Token: {}", token);
+                    info!(spiffe_id = %args.spiffe_id, ttl = %args.ttl, "Bootstrap token created");
+                }
+                TokenSubcommands::List(args) => {
+                    let config = ServerConfig::load_from_file(&args.config)?;
+                    let db = db::Db::open(&config.db_path)?;
+                    let tokens = db.list_tokens()?;
+                    if tokens.is_empty() {
+                        println!("No tokens found.");
+                    } else {
+                        let now = chrono::Utc::now();
+                        println!("{:<15} {:<50} {:<32} {}",
+                            "PREFIX", "SPIFFE ID", "Expires At", "Status");
+                        println!("{}", "-".repeat(105));
+                        for t in tokens {
+                            let status = if t.used {
+                                "USED"
+                            } else {
+                                let expires = DateTime::parse_from_rfc3339(&t.expires_at)
+                                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                                    .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
+                                if now > expires { "EXPIRED" } else { "ACTIVE" }
+                            };
+                            println!("{:<15} {:<50} {:<32} {}",
+                                format!("{}…", t.token_prefix),
+                                t.spiffe_id,
+                                t.expires_at,
+                                status);
+                        }
+                    }
+                }
+                TokenSubcommands::Revoke(args) => {
+                    let config = ServerConfig::load_from_file(&args.config)?;
+                    let db = db::Db::open(&config.db_path)?;
+                    if db.revoke_token(&args.token)? {
+                        println!("Token revoked.");
+                    } else {
+                        println!("Token not found or already used/expired.");
+                    }
+                }
+            }
+        }
+        Commands::Policy(policy_args) => {
+            match policy_args.command {
+                PolicySubcommands::List(args) => {
+                    let config = ServerConfig::load_from_file(&args.config)?;
+                    let db = db::Db::open(&config.db_path)?;
+                    let policies = db.list_policies()?;
+                    if policies.is_empty() {
+                        println!("No policies configured.");
+                    } else {
+                        println!("{:<5} {:<20} {:<45} {:<45} {}",
+                            "ID", "Name", "Source", "Destination", "Ports");
+                        println!("{}", "-".repeat(130));
+                        for p in policies {
+                            let ports = match &p.allowed_ports {
+                                Some(v) if !v.is_empty() =>
+                                    v.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", "),
+                                _ => "all".to_string(),
+                            };
+                            println!("{:<5} {:<20} {:<45} {:<45} {}", p.id, p.name, p.source, p.destination, ports);
+                        }
+                    }
+                }
+                PolicySubcommands::Add(args) => {
+                    let config = ServerConfig::load_from_file(&args.config)?;
+                    let db = db::Db::open(&config.db_path)?;
+                    let ports: Option<Vec<PortRange>> = args.ports.map(|s| {
+                        s.split(',').filter_map(|p| PortRange::parse(p.trim())).collect()
+                    });
+                    let id = db.add_policy(&args.name, &args.source, &args.destination, ports.as_deref())?;
+                    println!("Policy added (ID {}).", id);
+                }
+                PolicySubcommands::Remove(args) => {
+                    let config = ServerConfig::load_from_file(&args.config)?;
+                    let db = db::Db::open(&config.db_path)?;
+                    if db.remove_policy_by_id(args.id)? {
+                        println!("Policy {} removed.", args.id);
+                    } else {
+                        println!("Policy {} not found.", args.id);
+                    }
+                }
+            }
+        }
+        Commands::Node(node_args) => {
+            match node_args.command {
+                NodeSubcommands::List(args) => {
+                    let config = ServerConfig::load_from_file(&args.config)?;
+                    let db = db::Db::open(&config.db_path)?;
+                    let nodes = db.list_nodes()?;
+                    if nodes.is_empty() {
+                        println!("No nodes registered.");
+                    } else {
+                        println!("{:<50} {:<15} {:<30} {}",
+                            "SPIFFE ID", "Overlay IP", "Last Check-in", "Status");
+                        println!("{}", "-".repeat(110));
+                        let now = chrono::Utc::now();
+                        for n in nodes {
+                            let (age_secs, status) = DateTime::parse_from_rfc3339(&n.last_check_in)
+                                .ok()
+                                .map(|dt| {
+                                    let age = (now - dt.with_timezone(&chrono::Utc)).num_seconds();
+                                    let s = if age > NODE_STALE_SECS { "STALE" } else { "OK" };
+                                    (age, s)
+                                })
+                                .unwrap_or((0, "?"));
+                            println!("{:<50} {:<15} {:<30} {} ({}s ago)",
+                                n.spiffe_id, n.overlay_ip, n.last_check_in, status, age_secs);
+                        }
+                    }
+                }
+                NodeSubcommands::Remove(args) => {
+                    let config = ServerConfig::load_from_file(&args.config)?;
+                    let db = db::Db::open(&config.db_path)?;
+                    if db.remove_node(&args.spiffe_id)? {
+                        println!("Node {} removed.", args.spiffe_id);
+                    } else {
+                        println!("Node {} not found.", args.spiffe_id);
+                    }
                 }
             }
         }
@@ -268,10 +510,10 @@ async fn bootstrap_handler(
     State(state): State<AppState>,
     Json(payload): Json<BootstrapRequest>,
 ) -> impl IntoResponse {
-    println!("Bootstrap request received with token: {}", payload.token);
+    let token_prefix = &payload.token[..8.min(payload.token.len())];
     match state.db.consume_token(&payload.token) {
         Ok(Some(spiffe_id)) => {
-            println!("Token valid. Generating SVID for: {}", spiffe_id);
+            info!(spiffe_id = %spiffe_id, token_prefix = %token_prefix, "Bootstrap token consumed, issuing SVID");
             let ttl_hours = state.config.ca.svid_ttl_hours;
             match state.ca.sign_svid(&spiffe_id, ttl_hours) {
                 Ok((cert_pem, key_pem)) => {
@@ -283,17 +525,17 @@ async fn bootstrap_handler(
                     (StatusCode::OK, Json(resp)).into_response()
                 }
                 Err(e) => {
-                    eprintln!("Failed to sign client SVID: {:?}", e);
+                    error!(spiffe_id = %spiffe_id, err = ?e, "Failed to sign SVID");
                     (StatusCode::INTERNAL_SERVER_ERROR, "Failed to sign SVID").into_response()
                 }
             }
         }
         Ok(None) => {
-            println!("Invalid or expired token");
+            warn!(token_prefix = %token_prefix, "Invalid or expired bootstrap token");
             (StatusCode::BAD_REQUEST, "Invalid or expired bootstrap token").into_response()
         }
         Err(e) => {
-            eprintln!("Database error during bootstrap: {:?}", e);
+            error!(err = ?e, "Database error during bootstrap");
             (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
         }
     }
@@ -305,25 +547,19 @@ async fn sync_handler(
     Json(payload): Json<SyncRequest>,
 ) -> impl IntoResponse {
     let spiffe_id = client_spiffe_id.0;
-    println!("Sync request from authenticated node: {}", spiffe_id);
-    println!("  WireGuard public key: {}", payload.wireguard_pubkey);
-    println!("  Overlay IP: {}", payload.overlay_ip);
-    println!("  Advertised Endpoint: {:?}", payload.advertised_endpoint);
-
-    // Register node state in DB
     if let Err(e) = state.db.register_node(
         &spiffe_id,
         &payload.wireguard_pubkey,
         &payload.overlay_ip,
         payload.advertised_endpoint.as_deref(),
     ) {
-        eprintln!("Failed to register node in database: {:?}", e);
+        error!(spiffe_id = %spiffe_id, err = ?e, "Failed to register node");
         return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
     }
 
-    // Query authorized peers according to policies
-    match state.db.get_authorized_peers(&spiffe_id, &state.config.policies) {
+    match state.db.get_authorized_peers(&spiffe_id) {
         Ok(peers) => {
+            info!(spiffe_id = %spiffe_id, peers = peers.len(), "Sync OK");
             let peer_responses: Vec<PeerResponse> = peers
                 .into_iter()
                 .map(|p| PeerResponse {
@@ -331,12 +567,13 @@ async fn sync_handler(
                     wireguard_pubkey: p.wireguard_pubkey,
                     overlay_ip: p.overlay_ip,
                     advertised_endpoint: p.advertised_endpoint,
+                    allowed_ports: p.allowed_ports,
                 })
                 .collect();
             (StatusCode::OK, Json(SyncResponse { peers: peer_responses })).into_response()
         }
         Err(e) => {
-            eprintln!("Failed to get authorized peers: {:?}", e);
+            error!(spiffe_id = %spiffe_id, err = ?e, "Failed to get authorized peers");
             (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
         }
     }
@@ -347,18 +584,44 @@ async fn renew_handler(
     Extension(client_spiffe_id): Extension<ClientSpiffeId>,
 ) -> impl IntoResponse {
     let spiffe_id = client_spiffe_id.0;
-    println!("[renew] Renew request from: {}", spiffe_id);
     let ttl_hours = state.config.ca.svid_ttl_hours;
     match state.ca.sign_svid(&spiffe_id, ttl_hours) {
         Ok((cert_pem, key_pem)) => {
+            info!(spiffe_id = %spiffe_id, "SVID renewed");
             (StatusCode::OK, Json(RenewResponse {
                 certificate_pem: cert_pem,
                 private_key_pem: key_pem,
             })).into_response()
         }
         Err(e) => {
-            eprintln!("[renew] Failed to sign renewed SVID for {}: {:?}", spiffe_id, e);
+            error!(spiffe_id = %spiffe_id, err = ?e, "Failed to renew SVID");
             (StatusCode::INTERNAL_SERVER_ERROR, "Failed to renew SVID").into_response()
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    nodes: usize,
+    policies: usize,
+    active_tokens: usize,
+}
+
+async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.db_status() {
+        Ok(s) => (
+            StatusCode::OK,
+            Json(HealthResponse {
+                status: "ok",
+                nodes: s.node_count,
+                policies: s.policy_count,
+                active_tokens: s.active_token_count,
+            }),
+        ).into_response(),
+        Err(e) => {
+            error!(err = ?e, "Health check DB query failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "database error").into_response()
         }
     }
 }

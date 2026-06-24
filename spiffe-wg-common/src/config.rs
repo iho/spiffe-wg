@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use anyhow::{Context, Result};
+use crate::api::PortRange;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -8,6 +9,9 @@ pub struct ServerConfig {
     pub db_path: PathBuf,
     pub listen_address: String,
     pub ca: CaConfig,
+    /// Policies listed here are seeded into the database on `server init`.
+    /// At runtime the server always reads policies from the DB, not this field.
+    #[serde(default)]
     pub policies: Vec<PolicyConfig>,
 }
 
@@ -24,7 +28,8 @@ pub struct PolicyConfig {
     pub name: String,
     pub source: String,
     pub destination: String,
-    pub allowed_ports: Option<Vec<u16>>,
+    /// Each entry is a port (`443`) or a range (`"8000-8080"`).
+    pub allowed_ports: Option<Vec<PortRange>>,
 }
 
 impl ServerConfig {
@@ -100,7 +105,8 @@ policies:
         assert_eq!(config.ca.svid_ttl_hours, 24);
         assert_eq!(config.policies.len(), 1);
         assert_eq!(config.policies[0].name, "llm-to-registry");
-        assert_eq!(config.policies[0].allowed_ports.as_ref().unwrap(), &vec![443, 5000]);
+        assert_eq!(config.policies[0].allowed_ports.as_ref().unwrap(),
+                   &vec![PortRange::single(443), PortRange::single(5000)]);
         let _ = std::fs::remove_file(tmp_path);
     }
 

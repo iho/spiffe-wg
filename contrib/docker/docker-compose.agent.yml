@@ -1,0 +1,54 @@
+# Agent — runs on every node (home server, VPS, Raspberry Pi, etc.).
+#
+# IMPORTANT — host requirements before starting:
+#   1. WireGuard kernel module must be loaded:
+#        modprobe wireguard
+#        echo wireguard >> /etc/modules   # persist across reboots
+#   2. Place agent.yaml and ca.crt in the same directory as this file.
+#   3. Bootstrap (one time per node):
+#        docker compose -f docker-compose.agent.yml run --rm agent \
+#            spiffe-wg-agent bootstrap \
+#            --config /etc/spiffe-wg/agent.yaml \
+#            --token swgt_your_token_here
+#   4. docker compose -f docker-compose.agent.yml up -d
+#
+# Why --network host?
+#   WireGuard interfaces (ip link add type wireguard) are created in the host
+#   network namespace. Without --network host the interface would be created
+#   inside the container's isolated namespace and would disappear when the
+#   container stops — defeating the purpose entirely.
+
+services:
+  agent:
+    build:
+      context: ../..
+      dockerfile: contrib/docker/Dockerfile.agent
+    image: spiffe-wg-agent:latest
+    restart: unless-stopped
+
+    # Required: create WireGuard interfaces in the host network namespace.
+    network_mode: host
+
+    cap_add:
+      # Create and configure network interfaces (WireGuard, ip addr, ip link)
+      - NET_ADMIN
+      # Raw socket access needed by iptables
+      - NET_RAW
+
+    volumes:
+      # Your agent.yaml (read-only)
+      - ./agent.yaml:/etc/spiffe-wg/agent.yaml:ro
+      # CA cert pinned to the control plane (read-only)
+      - ./ca.crt:/etc/spiffe-wg/ca.crt:ro
+      # WireGuard keypair and SVID — persisted across restarts
+      - agent-data:/var/lib/spiffe-wg/agent
+
+    environment:
+      RUST_LOG: info
+
+    # Diagnostic: check interface state without entering the container
+    # docker compose -f docker-compose.agent.yml exec agent \
+    #     spiffe-wg-agent status --config /etc/spiffe-wg/agent.yaml
+
+volumes:
+  agent-data:

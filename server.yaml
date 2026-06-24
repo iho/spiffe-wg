@@ -10,3 +10,4 @@ policies:
   - name: "llm-to-registry"
     source: "spiffe://spiffe-wg.local/node/home-llm"
     destination: "spiffe://spiffe-wg.local/node/vps-registry"
+    # allowed_ports: [443, "8000-8080"]  # omit for unrestricted

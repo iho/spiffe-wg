@@ -2,6 +2,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
 use anyhow::{Context, Result};
+use tracing::info;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType
 };
@@ -34,7 +35,7 @@ impl Ca {
         }
 
         // Generate new self-signed CA
-        println!("CA certificates not found. Generating new Root CA...");
+        info!("CA certificates not found, generating new root CA");
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, "SPIFFE-WG Local CA");
         params.distinguished_name.push(DnType::OrganizationName, org_name);

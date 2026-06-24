@@ -1,0 +1,36 @@
+[Unit]
+Description=spiffe-wg control plane server
+Documentation=https://github.com/iho/spiffe-wg
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=spiffe-wg
+Group=spiffe-wg
+
+# Paths — adjust to match your deployment
+Environment=RUST_LOG=info
+ExecStartPre=/usr/local/bin/spiffe-wg-server init --config /etc/spiffe-wg/server.yaml
+ExecStart=/usr/local/bin/spiffe-wg-server run --config /etc/spiffe-wg/server.yaml
+
+# Keep the process alive; restart on crashes but not clean exits
+Restart=on-failure
+RestartSec=5s
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/spiffe-wg/server /etc/spiffe-wg
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=spiffe-wg-server
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,38 @@
+[Unit]
+Description=spiffe-wg agent daemon
+Documentation=https://github.com/iho/spiffe-wg
+After=network-online.target
+Wants=network-online.target
+# Ensure the WireGuard kernel module is loaded before we start
+After=sys-module-wireguard.device
+
+[Service]
+Type=simple
+
+# Paths — adjust to match your deployment
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/spiffe-wg-agent run --config /etc/spiffe-wg/agent.yaml
+
+# Keep the process alive; restart on crashes but not clean exits
+Restart=on-failure
+RestartSec=5s
+# Give the sync loop a moment to tear down the WireGuard interface cleanly
+TimeoutStopSec=10s
+
+# The agent needs root to manage WireGuard interfaces and iptables.
+# Scope privileges as tightly as possible despite running as root.
+User=root
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/spiffe-wg/agent /etc/spiffe-wg
+
+# Allow raw network operations needed for WireGuard and iptables
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=spiffe-wg-agent
+
+[Install]
+WantedBy=multi-user.target
