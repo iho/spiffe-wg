@@ -1,8 +1,8 @@
-**spys** — SPIFFE + WireGuard: Lightweight Zero-Trust Networking for Self-Hosters
+**spiffe-wg** — SPIFFE + WireGuard: Lightweight Zero-Trust Networking for Self-Hosters
 
-`spys` (SPIFFE-WG) is a minimal, Rust-based tool that brings **SPIFFE workload identity** together with **WireGuard** to create secure, dynamic overlay networks. Designed for solo developers, homelab enthusiasts, and small teams who want proper zero-trust networking without the complexity of Kubernetes, Istio, or full SPIRE deployments.
+`spiffe-wg` (SPIFFE-WG) is a minimal, Rust-based tool that brings **SPIFFE workload identity** together with **WireGuard** to create secure, dynamic overlay networks. Designed for solo developers, homelab enthusiasts, and small teams who want proper zero-trust networking without the complexity of Kubernetes, Istio, or full SPIRE deployments.
 
-## Why spys?
+## Why spiffe-wg?
 
 - **True zero-trust**: Nodes authenticate via short-lived SPIFFE SVIDs (X.509 certificates) and only see the peers they are explicitly authorized to talk to.
 - **NAT-friendly**: Automatic endpoint discovery and updates — works great for home servers behind residential NAT talking to VPS nodes.
