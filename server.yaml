@@ -1,0 +1,12 @@
+trust_domain: "spiffe-wg.local"
+db_path: "control-plane.db"
+listen_address: "0.0.0.0:8443"
+ca:
+  organization: "SPIFFE-WG Local CA"
+  svid_ttl_hours: 24
+  cert_path: "ca.crt"
+  key_path: "ca.key"
+policies:
+  - name: "llm-to-registry"
+    source: "spiffe://spiffe-wg.local/node/home-llm"
+    destination: "spiffe://spiffe-wg.local/node/vps-registry"

@@ -1,0 +1,10 @@
+node_identity: "spiffe://spiffe-wg.local/node/home-llm"
+control_plane:
+  endpoint: "https://127.0.0.1:8443"
+  ca_cert: "/etc/spiffe-wg/control-plane-ca.crt"
+  data_dir: "/var/lib/spiffe-wg/agent"
+wireguard:
+  interface_name: "spiffewg0"
+  listen_port: 51820
+  overlay_ip: "10.8.0.2/24"
+  advertised_endpoint: null  # set to "hostname:51820" if behind a public IP
