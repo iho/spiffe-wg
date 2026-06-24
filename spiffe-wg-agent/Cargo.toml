@@ -3,6 +3,23 @@ name = "spiffe-wg-agent"
 version = "0.1.0"
 edition = "2021"
 
+# WireGuard backend selection — choose at most one:
+#
+#   backend-netlink    — wireguard-control via kernel netlink (Linux only).
+#                        Eliminates the `wireguard-tools` runtime dependency.
+#                        Requires the WireGuard kernel module; iproute2 still needed.
+#
+#   backend-userspace  — wireguard-control via a running `boringtun-cli` process.
+#                        No kernel WireGuard module required; works in containers
+#                        that cannot load kernel modules.
+#                        Install boringtun: cargo install boringtun-cli
+#
+#   (default / neither) — subprocess calls to `ip`, `wg`, and `iptables`.
+#
+[features]
+backend-netlink    = ["dep:wireguard-control"]
+backend-userspace  = ["dep:wireguard-control"]
+
 [dependencies]
 spiffe-wg-common = { path = "../spiffe-wg-common" }
 tokio = { workspace = true }
@@ -19,3 +36,4 @@ base64 = { workspace = true }
 x509-parser = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+wireguard-control = { version = "1", optional = true }

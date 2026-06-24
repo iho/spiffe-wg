@@ -171,6 +171,36 @@ curl --cacert ca.crt https://<server>:8443/api/v1/health
 # {"status":"ok","nodes":2,"policies":1,"active_tokens":0}
 ```
 
+The server also exposes a Prometheus metrics endpoint at `GET /metrics` (no client cert required):
+
+```bash
+curl --cacert ca.crt https://<server>:8443/metrics
+```
+
+Available metrics:
+
+| Metric | Type | Description |
+|---|---|---|
+| `spiffe_wg_nodes_total` | Gauge | Total registered nodes |
+| `spiffe_wg_nodes_stale` | Gauge | Nodes not checked in within 5 minutes |
+| `spiffe_wg_policies_total` | Gauge | Total configured policies |
+| `spiffe_wg_active_tokens_total` | Gauge | Active (unused, non-expired) bootstrap tokens |
+| `spiffe_wg_sync_requests_total` | Counter | Peer sync requests; label `outcome`: `success`, `error` |
+| `spiffe_wg_bootstrap_requests_total` | Counter | Bootstrap attempts; label `outcome`: `success`, `auth_failure`, `error` |
+| `spiffe_wg_svid_renewals_total` | Counter | SVID renewal requests; label `outcome`: `success`, `error` |
+
+Prometheus scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: spiffe-wg-server
+    scheme: https
+    tls_config:
+      ca_file: /etc/prometheus/spiffe-wg-ca.crt
+    static_configs:
+      - targets: ["<server>:8443"]
+```
+
 ## Policy Management
 
 Policies can be created, listed, and deleted without restarting the server. Changes take effect within the next sync cycle (≤ 30 s).
@@ -342,7 +372,7 @@ Roadmap:
 
 - [x] Docker Compose and Dockerfiles (`contrib/docker/`)
 - [ ] Optional WireGuard key rotation
-- [ ] Metrics / health endpoint
+- [x] Prometheus metrics endpoint (`GET /metrics`)
 - [x] Port ranges in policies (`443`, `"8000-8080"` syntax)
 - [ ] IPv6 overlay support
 

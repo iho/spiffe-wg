@@ -26,6 +26,7 @@ use spiffe_wg_common::api::{
 pub mod db;
 pub mod ca;
 pub mod tls;
+pub mod metrics;
 
 #[derive(Parser, Debug)]
 #[command(name = "spiffe-wg-server")]
@@ -194,6 +195,7 @@ struct AppState {
     db: db::Db,
     ca: Arc<ca::Ca>,
     config: ServerConfig,
+    metrics: Arc<metrics::Metrics>,
 }
 
 #[derive(Clone, Debug)]
@@ -272,10 +274,15 @@ async fn main() -> Result<()> {
                 &server_key,
             )?;
 
+            let server_metrics = Arc::new(
+                metrics::Metrics::new().context("Failed to initialize metrics")?
+            );
+
             let state = AppState {
                 db,
                 ca: Arc::new(ca),
                 config: config.clone(),
+                metrics: server_metrics,
             };
 
             let app = Router::new()
@@ -283,6 +290,7 @@ async fn main() -> Result<()> {
                 .route("/api/v1/bootstrap", post(bootstrap_handler))
                 .route("/api/v1/sync", post(sync_handler))
                 .route("/api/v1/renew", post(renew_handler))
+                .route("/metrics", get(metrics_handler))
                 .with_state(state);
 
             let listener = tokio::net::TcpListener::bind(&config.listen_address)
@@ -517,6 +525,7 @@ async fn bootstrap_handler(
             let ttl_hours = state.config.ca.svid_ttl_hours;
             match state.ca.sign_svid(&spiffe_id, ttl_hours) {
                 Ok((cert_pem, key_pem)) => {
+                    state.metrics.bootstrap_requests.with_label_values(&["success"]).inc();
                     let resp = BootstrapResponse {
                         certificate_pem: cert_pem,
                         private_key_pem: key_pem,
@@ -525,16 +534,19 @@ async fn bootstrap_handler(
                     (StatusCode::OK, Json(resp)).into_response()
                 }
                 Err(e) => {
+                    state.metrics.bootstrap_requests.with_label_values(&["error"]).inc();
                     error!(spiffe_id = %spiffe_id, err = ?e, "Failed to sign SVID");
                     (StatusCode::INTERNAL_SERVER_ERROR, "Failed to sign SVID").into_response()
                 }
             }
         }
         Ok(None) => {
+            state.metrics.bootstrap_requests.with_label_values(&["auth_failure"]).inc();
             warn!(token_prefix = %token_prefix, "Invalid or expired bootstrap token");
             (StatusCode::BAD_REQUEST, "Invalid or expired bootstrap token").into_response()
         }
         Err(e) => {
+            state.metrics.bootstrap_requests.with_label_values(&["error"]).inc();
             error!(err = ?e, "Database error during bootstrap");
             (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
         }
@@ -553,12 +565,14 @@ async fn sync_handler(
         &payload.overlay_ip,
         payload.advertised_endpoint.as_deref(),
     ) {
+        state.metrics.sync_requests.with_label_values(&["error"]).inc();
         error!(spiffe_id = %spiffe_id, err = ?e, "Failed to register node");
         return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
     }
 
     match state.db.get_authorized_peers(&spiffe_id) {
         Ok(peers) => {
+            state.metrics.sync_requests.with_label_values(&["success"]).inc();
             info!(spiffe_id = %spiffe_id, peers = peers.len(), "Sync OK");
             let peer_responses: Vec<PeerResponse> = peers
                 .into_iter()
@@ -573,6 +587,7 @@ async fn sync_handler(
             (StatusCode::OK, Json(SyncResponse { peers: peer_responses })).into_response()
         }
         Err(e) => {
+            state.metrics.sync_requests.with_label_values(&["error"]).inc();
             error!(spiffe_id = %spiffe_id, err = ?e, "Failed to get authorized peers");
             (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
         }
@@ -587,6 +602,7 @@ async fn renew_handler(
     let ttl_hours = state.config.ca.svid_ttl_hours;
     match state.ca.sign_svid(&spiffe_id, ttl_hours) {
         Ok((cert_pem, key_pem)) => {
+            state.metrics.svid_renewals.with_label_values(&["success"]).inc();
             info!(spiffe_id = %spiffe_id, "SVID renewed");
             (StatusCode::OK, Json(RenewResponse {
                 certificate_pem: cert_pem,
@@ -594,6 +610,7 @@ async fn renew_handler(
             })).into_response()
         }
         Err(e) => {
+            state.metrics.svid_renewals.with_label_values(&["error"]).inc();
             error!(spiffe_id = %spiffe_id, err = ?e, "Failed to renew SVID");
             (StatusCode::INTERNAL_SERVER_ERROR, "Failed to renew SVID").into_response()
         }
@@ -624,6 +641,21 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
             (StatusCode::INTERNAL_SERVER_ERROR, "database error").into_response()
         }
     }
+}
+
+async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+    // Refresh gauges from DB on every scrape so Prometheus always sees current values.
+    if let Ok(s) = state.db.db_status() {
+        state.metrics.nodes_total.set(s.node_count as i64);
+        state.metrics.nodes_stale.set(s.stale_node_count as i64);
+        state.metrics.policies_total.set(s.policy_count as i64);
+        state.metrics.active_tokens.set(s.active_token_count as i64);
+    }
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        state.metrics.render(),
+    )
 }
 
 fn parse_ttl_to_secs(ttl: &str) -> Result<i64> {

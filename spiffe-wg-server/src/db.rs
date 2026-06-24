@@ -345,7 +345,7 @@ impl Db {
         Ok(n > 0)
     }
 
-    /// Return high-level counts for the `server status` command.
+    /// Return high-level counts for the `server status` command and metrics.
     pub fn db_status(&self) -> Result<DbStatus> {
         let conn = self.conn.lock().unwrap();
         let node_count: usize = conn
@@ -362,7 +362,16 @@ impl Db {
                 |r| r.get(0),
             )
             .context("Failed to count active tokens")?;
-        Ok(DbStatus { node_count, policy_count, active_token_count })
+        // RFC3339 strings are lexicographically ordered in UTC, so string < works correctly.
+        let stale_threshold = (Utc::now() - chrono::Duration::seconds(NODE_STALE_SECS)).to_rfc3339();
+        let stale_node_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE last_check_in < ?1",
+                params![stale_threshold],
+                |r| r.get(0),
+            )
+            .context("Failed to count stale nodes")?;
+        Ok(DbStatus { node_count, stale_node_count, policy_count, active_token_count })
     }
 }
 
@@ -393,6 +402,7 @@ pub struct StoredToken {
 #[derive(Debug, Clone)]
 pub struct DbStatus {
     pub node_count:         usize,
+    pub stale_node_count:   usize,
     pub policy_count:       usize,
     pub active_token_count: usize,
 }
